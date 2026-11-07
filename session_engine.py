@@ -19,6 +19,7 @@ from typing import List, Dict, Optional, Tuple, Any
 DEFAULT_CONV_DIR = os.path.expanduser("~/.gemini/antigravity-cli/conversations")
 DEFAULT_BRAIN_DIR = os.path.expanduser("~/.gemini/antigravity-cli/brain")
 DEFAULT_SUMMARIES_DB = os.path.expanduser("~/.gemini/antigravity-cli/conversation_summaries.db")
+DEFAULT_TOKEN_CACHE_DB = os.path.expanduser("~/.gemini/antigravity-cli/agy_chats_cache.db")
 PREVIEW_VIEW_FILE = os.path.expanduser("~/.agy_chats_preview_view")
 
 
@@ -748,3 +749,229 @@ def copy_to_clipboard(text: str) -> bool:
             except Exception:
                 pass
     return False
+
+
+# ==============================================================================
+# Token & Cost Analytics Engine
+# ==============================================================================
+
+GEMINI_PRICING = {
+    "gemini-pro": {
+        "name": "Gemini 2.5 Pro",
+        "input": 1.25,        # $1.25 / Million tokens
+        "output": 5.00,       # $5.00 / Million tokens
+        "cache_read": 0.3125, # $0.3125 / Million tokens
+    },
+    "gemini-flash": {
+        "name": "Gemini 2.5 Flash",
+        "input": 0.075,       # $0.075 / Million tokens
+        "output": 0.30,       # $0.30 / Million tokens
+        "cache_read": 0.01875,# $0.01875 / Million tokens
+    }
+}
+
+
+def init_token_cache_db(cache_path: str = DEFAULT_TOKEN_CACHE_DB) -> sqlite3.Connection:
+    """Initializes or connects to the indexed SQLite token cache."""
+    os.makedirs(os.path.dirname(os.path.abspath(cache_path)), exist_ok=True)
+    conn = sqlite3.connect(cache_path)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS session_tokens (
+            conversation_id TEXT PRIMARY KEY,
+            mtime REAL,
+            input_tokens INTEGER,
+            cache_read_tokens INTEGER,
+            output_tokens INTEGER,
+            total_tokens INTEGER,
+            cost_pro REAL,
+            cost_flash REAL,
+            last_computed TEXT
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_st_tokens ON session_tokens(total_tokens DESC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_st_cost ON session_tokens(cost_pro DESC)")
+    return conn
+
+
+def sync_token_cache(
+    brain_dir: str = DEFAULT_BRAIN_DIR,
+    cache_path: str = DEFAULT_TOKEN_CACHE_DB,
+    force: bool = False
+) -> Dict[str, Any]:
+    """Scans all Antigravity session transcripts and synchronizes the token/cost SQLite cache using mtime."""
+    if not os.path.exists(brain_dir):
+        return {"scanned": 0, "updated": 0, "sessions": 0}
+
+    conn = init_token_cache_db(cache_path)
+    cur = conn.cursor()
+
+    cur.execute("SELECT conversation_id, mtime FROM session_tokens")
+    cached = {row[0]: row[1] for row in cur.fetchall()}
+
+    to_insert = []
+    scanned = 0
+    updated = 0
+
+    pro_in = GEMINI_PRICING["gemini-pro"]["input"] / 1e6
+    pro_out = GEMINI_PRICING["gemini-pro"]["output"] / 1e6
+    pro_cache = GEMINI_PRICING["gemini-pro"]["cache_read"] / 1e6
+
+    flash_in = GEMINI_PRICING["gemini-flash"]["input"] / 1e6
+    flash_out = GEMINI_PRICING["gemini-flash"]["output"] / 1e6
+    flash_cache = GEMINI_PRICING["gemini-flash"]["cache_read"] / 1e6
+
+    for entry in os.scandir(brain_dir):
+        if not entry.is_dir():
+            continue
+        cid = entry.name
+        t_path = os.path.join(entry.path, ".system_generated", "logs", "transcript.jsonl")
+        if not os.path.exists(t_path):
+            continue
+
+        scanned += 1
+        try:
+            mtime = os.path.getmtime(t_path)
+        except OSError:
+            continue
+
+        if not force and cid in cached and cached[cid] == mtime:
+            continue
+
+        s_inp = 0
+        s_cache = 0
+        s_out = 0
+
+        try:
+            with open(t_path, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    try:
+                        d = json.loads(line)
+                        if d.get("type") == "PLANNER_RESPONSE":
+                            s_inp += d.get("input_tokens") or 0
+                            s_cache += d.get("cache_read_tokens") or 0
+                            s_out += d.get("output_tokens") or 0
+                    except Exception:
+                        pass
+        except Exception:
+            continue
+
+        total_tok = s_inp + s_cache + s_out
+        cost_pro = (s_inp * pro_in) + (s_cache * pro_cache) + (s_out * pro_out)
+        cost_flash = (s_inp * flash_in) + (s_cache * flash_cache) + (s_out * flash_out)
+
+        to_insert.append((
+            cid, mtime, s_inp, s_cache, s_out, total_tok, cost_pro, cost_flash,
+            datetime.now(timezone.utc).isoformat()
+        ))
+        updated += 1
+
+    if to_insert:
+        cur.executemany("""
+            INSERT OR REPLACE INTO session_tokens (
+                conversation_id, mtime, input_tokens, cache_read_tokens, output_tokens,
+                total_tokens, cost_pro, cost_flash, last_computed
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, to_insert)
+        conn.commit()
+
+    cur.execute("SELECT count(*), sum(input_tokens), sum(cache_read_tokens), sum(output_tokens), sum(cost_pro), sum(cost_flash) FROM session_tokens")
+    row = cur.fetchone()
+    conn.close()
+
+    return {
+        "scanned": scanned,
+        "updated": updated,
+        "sessions": row[0] or 0,
+        "input_tokens": row[1] or 0,
+        "cache_read_tokens": row[2] or 0,
+        "output_tokens": row[3] or 0,
+        "total_tokens": (row[1] or 0) + (row[2] or 0) + (row[3] or 0),
+        "cost_pro": row[4] or 0.0,
+        "cost_flash": row[5] or 0.0,
+    }
+
+
+def get_session_tokens(cid: str, cache_path: str = DEFAULT_TOKEN_CACHE_DB) -> Dict[str, Any]:
+    """Retrieves cached token counts and costs for a conversation."""
+    empty = {
+        "input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0,
+        "total_tokens": 0, "cost_pro": 0.0, "cost_flash": 0.0
+    }
+    if not os.path.exists(cache_path):
+        return empty
+    try:
+        conn = sqlite3.connect(cache_path)
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT input_tokens, cache_read_tokens, output_tokens, total_tokens, cost_pro, cost_flash
+            FROM session_tokens WHERE conversation_id = ?
+        """, (cid,))
+        row = cur.fetchone()
+        conn.close()
+        if row:
+            return {
+                "input_tokens": row[0] or 0,
+                "cache_read_tokens": row[1] or 0,
+                "output_tokens": row[2] or 0,
+                "total_tokens": row[3] or 0,
+                "cost_pro": row[4] or 0.0,
+                "cost_flash": row[5] or 0.0,
+            }
+    except Exception:
+        pass
+    return empty
+
+
+def get_all_sessions_tokens(cache_path: str = DEFAULT_TOKEN_CACHE_DB) -> Dict[str, Dict[str, Any]]:
+    """Retrieves all cached token metrics indexed by conversation ID."""
+    if not os.path.exists(cache_path):
+        return {}
+    try:
+        conn = sqlite3.connect(cache_path)
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT conversation_id, input_tokens, cache_read_tokens, output_tokens, total_tokens, cost_pro, cost_flash
+            FROM session_tokens
+        """)
+        rows = cur.fetchall()
+        conn.close()
+        return {
+            r[0]: {
+                "input_tokens": r[1] or 0,
+                "cache_read_tokens": r[2] or 0,
+                "output_tokens": r[3] or 0,
+                "total_tokens": r[4] or 0,
+                "cost_pro": r[5] or 0.0,
+                "cost_flash": r[6] or 0.0,
+            }
+            for r in rows
+        }
+    except Exception:
+        return {}
+
+
+def format_token_count(n: int) -> str:
+    """Formats an integer token count into compact human readable format (e.g. 1.2M, 45.3k, 120)."""
+    if not n or n <= 0:
+        return "-"
+    if n >= 1_000_000_000:
+        return f"{n / 1_000_000_000:.1f}B"
+    elif n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M"
+    elif n >= 1_000:
+        return f"{n / 1_000:.1f}k"
+    return str(n)
+
+
+def format_cost(cost: float) -> str:
+    """Formats estimated dollar cost into compact human readable format."""
+    if not cost or cost <= 0:
+        return "-"
+    if cost >= 100:
+        return f"${cost:.1f}"
+    elif cost >= 1.0:
+        return f"${cost:.2f}"
+    elif cost >= 0.01:
+        return f"${cost:.2f}"
+    return f"${cost:.3f}"
+

@@ -51,7 +51,13 @@ from session_engine import (
     build_resume_cmd,
     DEFAULT_SUMMARIES_DB,
     DEFAULT_BRAIN_DIR,
-    DEFAULT_CONV_DIR
+    DEFAULT_CONV_DIR,
+    sync_token_cache,
+    get_session_tokens,
+    get_all_sessions_tokens,
+    format_token_count,
+    format_cost,
+    GEMINI_PRICING
 )
 from tui import (
     MainChatsTUI,
@@ -143,11 +149,15 @@ def resume_latest(launch: bool = False):
     resume_conversation(cid, launch=launch)
 
 
-def list_table(show_all: bool = False):
-    """Prints a non-interactive tabular summary of conversations."""
+def list_table(show_all: bool = False, limit: int = 0):
+    """Prints a non-interactive tabular summary of conversations with token counts and estimated costs."""
     if not os.path.exists(DEFAULT_SUMMARIES_DB):
         console.print("[bold yellow]No conversation summaries database found.[/bold yellow]")
         return
+
+    # Sync token cache
+    sync_token_cache()
+    tok_map = get_all_sessions_tokens()
 
     conn = sqlite3.connect(DEFAULT_SUMMARIES_DB)
     cur = conn.cursor()
@@ -169,11 +179,20 @@ def list_table(show_all: bool = False):
         console.print("[yellow]No conversations found.[/yellow]")
         return
 
+    if limit > 0:
+        rows = rows[:limit]
+
     table = Table(title="Antigravity Conversations", expand=True, box=box.ROUNDED)
     table.add_column("ID", style="cyan", width=10)
     table.add_column("Steps", justify="right", width=7)
-    table.add_column("Workspace", style="green", width=16)
+    table.add_column("Tokens", justify="right", style="magenta", width=9)
+    table.add_column("Est. Cost", justify="right", style="green", width=10)
+    table.add_column("Workspace", style="blue", width=16)
     table.add_column("Title / Snippet", style="white", ratio=1)
+
+    total_steps = 0
+    total_tokens = 0
+    total_cost = 0.0
 
     for row in rows:
         cid, title, prev, step_count, last_mod, ws_uris, agent_name = row
@@ -183,9 +202,29 @@ def list_table(show_all: bool = False):
             if agent_name: eff_title = f"[{agent_name}]"
             elif prev: eff_title = prev.strip().splitlines()[0][:50]
             else: eff_title = "(Untitled Session)"
-        table.add_row(cid[:8], str(step_count), escape(ws_label[:16]), escape(eff_title))
+
+        tok_data = tok_map.get(cid, {})
+        tot_tok = tok_data.get("total_tokens", 0)
+        c_pro = tok_data.get("cost_pro", 0.0)
+
+        total_steps += step_count or 0
+        total_tokens += tot_tok
+        total_cost += c_pro
+
+        tok_str = format_token_count(tot_tok)
+        cost_str = format_cost(c_pro)
+
+        table.add_row(
+            cid[:8],
+            str(step_count),
+            tok_str,
+            cost_str,
+            escape(ws_label[:16]),
+            escape(eff_title)
+        )
 
     console.print(table)
+    console.print(f"[dim]Total:[/dim] [bold cyan]{len(rows)}[/bold cyan] sessions • [bold magenta]{total_steps:,}[/bold magenta] steps • [bold magenta]{format_token_count(total_tokens)}[/bold magenta] tokens • [bold green]${total_cost:,.2f} USD[/bold green] [dim](Gemini 2.5 Pro est.)[/dim]\n")
 
 
 def print_turns_table(reader: SessionReader, filter_q: str = ""):
@@ -256,6 +295,134 @@ def print_tools_table(reader: SessionReader, turn_num: Optional[int] = None):
     console.print(f"[dim]Total tools: {total_tools}[/dim]")
 
 
+def show_cost_report():
+    """Renders a comprehensive Rich dashboard of lifetime token consumption and estimated Gemini costs across all Antigravity sessions."""
+    console.print("\n[bold cyan]Syncing Antigravity token cache...[/bold cyan]")
+    stats = sync_token_cache()
+    tok_map = get_all_sessions_tokens()
+
+    if not os.path.exists(DEFAULT_SUMMARIES_DB):
+        console.print("[bold yellow]No conversation summaries database found.[/bold yellow]")
+        return
+
+    conn = sqlite3.connect(DEFAULT_SUMMARIES_DB)
+    cur = conn.cursor()
+    cur.execute("""
+        SELECT conversation_id, title, preview, step_count, last_modified_time, workspace_uris, agent_name
+        FROM conversation_summaries ORDER BY last_modified_time DESC
+    """)
+    all_summaries = cur.fetchall()
+    conn.close()
+
+    total_sessions = len(all_summaries)
+    sessions_with_tokens = sum(1 for s in tok_map.values() if s.get("total_tokens", 0) > 0)
+    total_in = stats.get("input_tokens", 0)
+    total_cache = stats.get("cache_read_tokens", 0)
+    total_out = stats.get("output_tokens", 0)
+    total_all = total_in + total_cache + total_out
+    cost_pro = stats.get("cost_pro", 0.0)
+    cost_flash = stats.get("cost_flash", 0.0)
+
+    # 1. Executive Summary Panel
+    summary_text = Text()
+    summary_text.append("Lifetime Antigravity Token & Cost Overview\n\n", style="bold white")
+    summary_text.append("  Total Conversations  : ", style="bold")
+    summary_text.append(f"{total_sessions:,}\n", style="cyan")
+    summary_text.append("  Sessions with Logs   : ", style="bold")
+    summary_text.append(f"{sessions_with_tokens:,}\n\n", style="cyan")
+
+    summary_text.append("  Input Tokens         : ", style="bold")
+    summary_text.append(f"{total_in:,}\n", style="magenta")
+    summary_text.append("  Context Cache Read   : ", style="bold")
+    summary_text.append(f"{total_cache:,}\n", style="blue")
+    summary_text.append("  Output Tokens        : ", style="bold")
+    summary_text.append(f"{total_out:,}\n", style="yellow")
+    summary_text.append("  Combined Processed   : ", style="bold")
+    summary_text.append(f"{total_all:,}\n\n", style="bold white")
+
+    summary_text.append("  Est. Commercial Value (Gemini 2.5 Pro)   : ", style="bold")
+    summary_text.append(f"${cost_pro:,.2f} USD\n", style="bold green")
+    summary_text.append("  Est. Commercial Value (Gemini 2.5 Flash) : ", style="bold")
+    summary_text.append(f"${cost_flash:,.2f} USD\n", style="bold green")
+
+    console.print(Panel(summary_text, title="[bold green]Antigravity Token Analytics[/bold green]", box=box.ROUNDED))
+
+    # 2. Workspace Breakdown Table
+    from collections import defaultdict
+    ws_agg = defaultdict(lambda: {"count": 0, "steps": 0, "in": 0, "cache": 0, "out": 0, "cost": 0.0})
+    for row in all_summaries:
+        cid, title, prev, step_count, last_mod, ws_uris, agent_name = row
+        label = get_workspace_label(ws_uris)
+        t = tok_map.get(cid, {})
+        ws_agg[label]["count"] += 1
+        ws_agg[label]["steps"] += step_count or 0
+        ws_agg[label]["in"] += t.get("input_tokens", 0)
+        ws_agg[label]["cache"] += t.get("cache_read_tokens", 0)
+        ws_agg[label]["out"] += t.get("output_tokens", 0)
+        ws_agg[label]["cost"] += t.get("cost_pro", 0.0)
+
+    ws_table = Table(title="Workspace Token & Cost Breakdown", expand=True, box=box.ROUNDED)
+    ws_table.add_column("Workspace", style="cyan", width=25)
+    ws_table.add_column("Chats", justify="right", width=6)
+    ws_table.add_column("Steps", justify="right", width=7)
+    ws_table.add_column("Input", justify="right", style="magenta", width=9)
+    ws_table.add_column("Cache Read", justify="right", style="blue", width=11)
+    ws_table.add_column("Output", justify="right", style="yellow", width=8)
+    ws_table.add_column("Est. Cost (Pro)", justify="right", style="bold green", width=15)
+
+    for ws, data in sorted(ws_agg.items(), key=lambda x: x[1]["cost"], reverse=True)[:15]:
+        ws_table.add_row(
+            escape(ws[:25]),
+            str(data["count"]),
+            str(data["steps"]),
+            format_token_count(data["in"]),
+            format_token_count(data["cache"]),
+            format_token_count(data["out"]),
+            f"${data['cost']:,.2f}" if data['cost'] > 0 else "-"
+        )
+    console.print(ws_table)
+
+    # 3. Top 15 Most Resource-Intensive Sessions
+    top_table = Table(title="Top 15 Most Resource-Intensive Sessions", expand=True, box=box.ROUNDED)
+    top_table.add_column("#", justify="right", width=3, style="dim")
+    top_table.add_column("ID", style="cyan", width=10)
+    top_table.add_column("Steps", justify="right", width=6)
+    top_table.add_column("Total Tokens", justify="right", style="magenta", width=12)
+    top_table.add_column("Est. Cost", justify="right", style="bold green", width=11)
+    top_table.add_column("Workspace", style="blue", width=18)
+    top_table.add_column("Title / Snippet", style="white", ratio=1)
+
+    sorted_sessions = sorted(
+        all_summaries,
+        key=lambda r: tok_map.get(r[0], {}).get("cost_pro", 0.0),
+        reverse=True
+    )
+
+    for rank, row in enumerate(sorted_sessions[:15], 1):
+        cid, title, prev, step_count, last_mod, ws_uris, agent_name = row
+        t = tok_map.get(cid, {})
+        tot_tok = t.get("total_tokens", 0)
+        c_pro = t.get("cost_pro", 0.0)
+        ws_label = get_workspace_label(ws_uris)
+        eff_title = (title or "").strip()
+        if not eff_title:
+            if agent_name: eff_title = f"[{agent_name}]"
+            elif prev: eff_title = prev.strip().splitlines()[0][:40]
+            else: eff_title = "(Untitled Session)"
+
+        top_table.add_row(
+            str(rank),
+            cid[:8],
+            str(step_count),
+            format_token_count(tot_tok),
+            f"${c_pro:,.2f}" if c_pro > 0 else "-",
+            escape(ws_label[:18]),
+            escape(eff_title)
+        )
+    console.print(top_table)
+    console.print()
+
+
 # ==============================================================================
 # FZF shell (claude-chats look): fzf in the top ~75%, shortcut bar + resume commands in the bottom ~25%
 # ==============================================================================
@@ -285,6 +452,7 @@ def build_fzf_items(state: Dict[str, Any]) -> Tuple[str, int]:
     if not rows and not show_all:
         rows = _query_rows(True)
 
+    tok_map = get_all_sessions_tokens()
     entries = []
     for cid, title, prev, step_count, last_mod, ws_uris, agent_name, depth, parent_id in rows:
         rel_time = format_relative(parse_time(last_mod))
@@ -299,12 +467,20 @@ def build_fzf_items(state: Dict[str, Any]) -> Tuple[str, int]:
                 effective_title = "(Untitled Session)"
         effective_title = effective_title.replace("\t", " ")
 
+        tok_data = tok_map.get(cid, {})
+        tot_tok = tok_data.get("total_tokens", 0)
+        c_pro = tok_data.get("cost_pro", 0.0)
+        tok_str = format_token_count(tot_tok) if tot_tok > 0 else "-"
+        cost_str = format_cost(c_pro) if c_pro > 0 else "-"
+
         tag = "\033[35m[agent]\033[0m" if agent_name else "\033[32m●\033[0m"
         display_col = (
             f"{tag} \033[36m{cid[:8]}\033[0m  "
-            f"\033[1;37m{effective_title:<38}\033[0m  "
-            f"\033[33m{rel_time:<10}\033[0m  "
-            f"\033[34m{step_count:>3} steps\033[0m  "
+            f"\033[1;37m{effective_title:<32}\033[0m  "
+            f"\033[33m{rel_time:<9}\033[0m  "
+            f"\033[34m{step_count:>3} stp\033[0m  "
+            f"\033[35m{tok_str:>7}\033[0m  "
+            f"\033[32m{cost_str:>6}\033[0m  "
             f"\033[2m{workspace}\033[0m"
         )
         dir_label, dir_path = normalize_dir(ws_uris)
@@ -490,7 +666,18 @@ def main():
     parser.add_argument(
         "-l", "--list",
         action="store_true",
-        help="Print conversation list in tabular format and exit."
+        help="Print conversation list in tabular format with token counts and estimated costs, then exit."
+    )
+    parser.add_argument(
+        "--cost", "-C",
+        dest="show_cost",
+        action="store_true",
+        help="Display comprehensive token consumption and estimated Gemini cost analysis across all Antigravity sessions."
+    )
+    parser.add_argument(
+        "--sync-tokens",
+        action="store_true",
+        help="Force rebuild/resync of the token & cost SQLite cache."
     )
     parser.add_argument(
         "-c", "--continue", "--last",
@@ -688,9 +875,20 @@ def main():
         resume_latest(launch=args.launch)
         return
 
+    # 3b. Handle Cost Analytics & Token Sync CLI
+    if args.conversation in ("cost", "tokens") or args.show_cost:
+        show_cost_report()
+        return
+
+    if args.sync_tokens:
+        console.print("[bold cyan]Re-syncing token cache...[/bold cyan]")
+        st = sync_token_cache(force=True)
+        console.print(f"[bold green]✔[/bold green] Synced {st['sessions']} sessions ({st['updated']} updated, {format_token_count(st['total_tokens'])} tokens, ${st['cost_pro']:.2f} Pro est.)\n")
+        return
+
     # 4. Handle List Table
     if args.list:
-        list_table(show_all=args.all)
+        list_table(show_all=args.all, limit=args.limit)
         return
 
     # 5. Handle Transcript View
@@ -906,6 +1104,7 @@ def main():
 
     # 10. Default Launch: the fzf-based browser (claude-chats look) when fzf is available and we have a console;
     #     --tui (or no fzf / no console) uses the Rich split-pane TUI.
+    sync_token_cache()
     if (args.fzf or not args.tui) and shutil.which("fzf") and sys.stdout.isatty():
         if run_fzf_tui(initial_query=args.conversation or "", show_all=args.all, launch=args.launch,
                        limit=args.limit, group=args.group):
