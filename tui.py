@@ -216,13 +216,14 @@ def show_transcript_pager(cid: str, brain_dir: str = DEFAULT_BRAIN_DIR):
 
     tok_data = get_session_tokens(cid)
     tot_tok = tok_data.get("total_tokens", 0)
+    cost_flash = tok_data.get("cost_flash", 0.0)
     cost_pro = tok_data.get("cost_pro", 0.0)
 
     buf = []
     buf.append("=" * 70)
     buf.append(f"TRANSCRIPT FOR CONVERSATION {cid}")
     if tot_tok > 0:
-        buf.append(f"Tokens: {format_token_count(tot_tok)} ({format_token_count(tok_data['input_tokens'])} in, {format_token_count(tok_data['output_tokens'])} out, {format_token_count(tok_data['cache_read_tokens'])} cached) | Est. Cost: {format_cost(cost_pro)} Pro")
+        buf.append(f"Tokens: {format_token_count(tot_tok)} ({format_token_count(tok_data['input_tokens'])} in, {format_token_count(tok_data['output_tokens'])} out, {format_token_count(tok_data['cache_read_tokens'])} cached) | Est. Cost: {format_cost(cost_flash)} Flash / {format_cost(cost_pro)} Pro")
     buf.append("=" * 70)
     buf.append("")
 
@@ -821,6 +822,7 @@ def build_conversation_preview_lines(
 
     tok_data = get_session_tokens(cid)
     tot_tok = tok_data.get("total_tokens", 0)
+    cost_flash = tok_data.get("cost_flash", 0.0)
     cost_pro = tok_data.get("cost_pro", 0.0)
 
     t_stats = Text("Stats:     ", style="bold")
@@ -828,7 +830,7 @@ def build_conversation_preview_lines(
     t_stats.append(f" • {len(turns)} user turns", style="blue")
     if tot_tok > 0:
         t_stats.append(f" • {format_token_count(tot_tok)} tok", style="magenta")
-        t_stats.append(f" • {format_cost(cost_pro)}", style="bold green")
+        t_stats.append(f" • {format_cost(cost_flash)}", style="bold green")
     lines.append(t_stats)
 
     if tot_tok > 0:
@@ -838,7 +840,7 @@ def build_conversation_preview_lines(
         t_tok.append(f"{format_token_count(tok_data['output_tokens'])} out", style="yellow")
         t_tok.append(" • ", style="dim")
         t_tok.append(f"{format_token_count(tok_data['cache_read_tokens'])} cached", style="blue")
-        t_tok.append(f" ({format_cost(cost_pro)} Pro)", style="bold green")
+        t_tok.append(f" ({format_cost(cost_flash)} Flash / {format_cost(cost_pro)} Pro)", style="bold green")
         lines.append(t_tok)
 
     t_ws = Text("Workspace: ", style="bold")
@@ -967,10 +969,11 @@ def build_directory_preview_lines(dir_name: str, dir_path: str, rows_in_dir: Lis
 
     tok_map = get_all_sessions_tokens()
     dir_tokens = sum(tok_map.get(r[0], {}).get("total_tokens", 0) for r in rows_in_dir)
-    dir_cost = sum(tok_map.get(r[0], {}).get("cost_pro", 0.0) for r in rows_in_dir)
+    dir_cost_flash = sum(tok_map.get(r[0], {}).get("cost_flash", 0.0) for r in rows_in_dir)
+    dir_cost_pro = sum(tok_map.get(r[0], {}).get("cost_pro", 0.0) for r in rows_in_dir)
     if dir_tokens > 0:
         lines.append(Text("Total Tokens:   ", style="bold") + Text(format_token_count(dir_tokens), style="bold magenta"))
-        lines.append(Text("Est. Cost:      ", style="bold") + Text(f"${dir_cost:.2f} USD (Gemini Pro)", style="bold green"))
+        lines.append(Text("Est. Cost:      ", style="bold") + Text(f"${dir_cost_flash:.2f} USD (Flash) / ${dir_cost_pro:.2f} (Pro)", style="bold green"))
 
     if rows_in_dir:
         latest = rows_in_dir[0]
@@ -1433,7 +1436,7 @@ class MainChatsTUI:
                     fol_badge = f"{icon} 📂 {item['dir_key'][:10]}"
                     title_badge = f"{item['count']} sessions  [dim]({item['dir_path'][:25]})[/dim]"
                     steps_sum = str(sum(r[3] for r in item["rows"] if len(r) > 3 and r[3]))
-                    dir_cost = sum(self.tok_map.get(r[0], {}).get("cost_pro", 0.0) for r in item["rows"])
+                    dir_cost = sum(self.tok_map.get(r[0], {}).get("cost", 0.0) for r in item["rows"])
                     cost_str = format_cost(dir_cost)
                     list_table.add_row(
                         icon,
@@ -1452,8 +1455,8 @@ class MainChatsTUI:
                     rel_time = format_relative(dt)
                     dot = "[magenta]▲[/magenta]" if r[6] else "[green]●[/green]"
                     id_str = f" >{cid[:6]}" if is_selected else f"  {cid[:6]}"
-                    c_pro = self.tok_map.get(cid, {}).get("cost_pro", 0.0)
-                    cost_str = format_cost(c_pro)
+                    c_cost = self.tok_map.get(cid, {}).get("cost", 0.0)
+                    cost_str = format_cost(c_cost)
                     list_table.add_row(
                         dot,
                         id_str,
@@ -1512,8 +1515,8 @@ class MainChatsTUI:
                 dot = "[magenta]▲[/magenta]" if agent_name else "[green]●[/green]"
                 id_str = f">{cid[:7]}" if is_selected else f" {cid[:7]}"
                 row_style = "bold white on blue" if is_selected else "none"
-                c_pro = self.tok_map.get(cid, {}).get("cost_pro", 0.0)
-                cost_str = format_cost(c_pro)
+                c_cost = self.tok_map.get(cid, {}).get("cost", 0.0)
+                cost_str = format_cost(c_cost)
 
                 list_table.add_row(
                     dot,

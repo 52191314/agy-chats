@@ -205,14 +205,14 @@ def list_table(show_all: bool = False, limit: int = 0):
 
         tok_data = tok_map.get(cid, {})
         tot_tok = tok_data.get("total_tokens", 0)
-        c_pro = tok_data.get("cost_pro", 0.0)
+        c_cost = tok_data.get("cost", 0.0)
 
         total_steps += step_count or 0
         total_tokens += tot_tok
-        total_cost += c_pro
+        total_cost += c_cost
 
         tok_str = format_token_count(tot_tok)
-        cost_str = format_cost(c_pro)
+        cost_str = format_cost(c_cost)
 
         table.add_row(
             cid[:8],
@@ -224,7 +224,7 @@ def list_table(show_all: bool = False, limit: int = 0):
         )
 
     console.print(table)
-    console.print(f"[dim]Total:[/dim] [bold cyan]{len(rows)}[/bold cyan] sessions • [bold magenta]{total_steps:,}[/bold magenta] steps • [bold magenta]{format_token_count(total_tokens)}[/bold magenta] tokens • [bold green]${total_cost:,.2f} USD[/bold green] [dim](Gemini 2.5 Pro est.)[/dim]\n")
+    console.print(f"[dim]Total:[/dim] [bold cyan]{len(rows)}[/bold cyan] sessions • [bold magenta]{total_steps:,}[/bold magenta] steps • [bold magenta]{format_token_count(total_tokens)}[/bold magenta] tokens • [bold green]${total_cost:,.2f} USD[/bold green] [dim](Gemini 3.8 Flash est.)[/dim]\n")
 
 
 def print_turns_table(reader: SessionReader, filter_q: str = ""):
@@ -340,16 +340,16 @@ def show_cost_report():
     summary_text.append("  Combined Processed   : ", style="bold")
     summary_text.append(f"{total_all:,}\n\n", style="bold white")
 
-    summary_text.append("  Est. Commercial Value (Gemini 2.5 Pro)   : ", style="bold")
-    summary_text.append(f"${cost_pro:,.2f} USD\n", style="bold green")
-    summary_text.append("  Est. Commercial Value (Gemini 2.5 Flash) : ", style="bold")
+    summary_text.append("  Est. Commercial Value (Gemini 3.8 Flash) : ", style="bold")
     summary_text.append(f"${cost_flash:,.2f} USD\n", style="bold green")
+    summary_text.append("  Est. Commercial Value (Gemini 2.5 Pro)   : ", style="bold")
+    summary_text.append(f"${cost_pro:,.2f} USD\n", style="dim green")
 
     console.print(Panel(summary_text, title="[bold green]Antigravity Token Analytics[/bold green]", box=box.ROUNDED))
 
     # 2. Workspace Breakdown Table
     from collections import defaultdict
-    ws_agg = defaultdict(lambda: {"count": 0, "steps": 0, "in": 0, "cache": 0, "out": 0, "cost": 0.0})
+    ws_agg = defaultdict(lambda: {"count": 0, "steps": 0, "in": 0, "cache": 0, "out": 0, "cost_flash": 0.0, "cost_pro": 0.0})
     for row in all_summaries:
         cid, title, prev, step_count, last_mod, ws_uris, agent_name = row
         label = get_workspace_label(ws_uris)
@@ -359,7 +359,8 @@ def show_cost_report():
         ws_agg[label]["in"] += t.get("input_tokens", 0)
         ws_agg[label]["cache"] += t.get("cache_read_tokens", 0)
         ws_agg[label]["out"] += t.get("output_tokens", 0)
-        ws_agg[label]["cost"] += t.get("cost_pro", 0.0)
+        ws_agg[label]["cost_flash"] += t.get("cost_flash", 0.0)
+        ws_agg[label]["cost_pro"] += t.get("cost_pro", 0.0)
 
     ws_table = Table(title="Workspace Token & Cost Breakdown", expand=True, box=box.ROUNDED)
     ws_table.add_column("Workspace", style="cyan", width=25)
@@ -368,9 +369,10 @@ def show_cost_report():
     ws_table.add_column("Input", justify="right", style="magenta", width=9)
     ws_table.add_column("Cache Read", justify="right", style="blue", width=11)
     ws_table.add_column("Output", justify="right", style="yellow", width=8)
-    ws_table.add_column("Est. Cost (Pro)", justify="right", style="bold green", width=15)
+    ws_table.add_column("Flash Cost", justify="right", style="bold green", width=11)
+    ws_table.add_column("Pro Cost", justify="right", style="dim green", width=11)
 
-    for ws, data in sorted(ws_agg.items(), key=lambda x: x[1]["cost"], reverse=True)[:15]:
+    for ws, data in sorted(ws_agg.items(), key=lambda x: x[1]["cost_flash"], reverse=True)[:15]:
         ws_table.add_row(
             escape(ws[:25]),
             str(data["count"]),
@@ -378,7 +380,8 @@ def show_cost_report():
             format_token_count(data["in"]),
             format_token_count(data["cache"]),
             format_token_count(data["out"]),
-            f"${data['cost']:,.2f}" if data['cost'] > 0 else "-"
+            f"${data['cost_flash']:,.2f}" if data['cost_flash'] > 0 else "-",
+            f"${data['cost_pro']:,.2f}" if data['cost_pro'] > 0 else "-"
         )
     console.print(ws_table)
 
@@ -388,13 +391,14 @@ def show_cost_report():
     top_table.add_column("ID", style="cyan", width=10)
     top_table.add_column("Steps", justify="right", width=6)
     top_table.add_column("Total Tokens", justify="right", style="magenta", width=12)
-    top_table.add_column("Est. Cost", justify="right", style="bold green", width=11)
+    top_table.add_column("Flash Cost", justify="right", style="bold green", width=11)
+    top_table.add_column("Pro Cost", justify="right", style="dim green", width=11)
     top_table.add_column("Workspace", style="blue", width=18)
     top_table.add_column("Title / Snippet", style="white", ratio=1)
 
     sorted_sessions = sorted(
         all_summaries,
-        key=lambda r: tok_map.get(r[0], {}).get("cost_pro", 0.0),
+        key=lambda r: tok_map.get(r[0], {}).get("total_tokens", 0),
         reverse=True
     )
 
@@ -402,6 +406,7 @@ def show_cost_report():
         cid, title, prev, step_count, last_mod, ws_uris, agent_name = row
         t = tok_map.get(cid, {})
         tot_tok = t.get("total_tokens", 0)
+        c_flash = t.get("cost_flash", 0.0)
         c_pro = t.get("cost_pro", 0.0)
         ws_label = get_workspace_label(ws_uris)
         eff_title = (title or "").strip()
@@ -415,6 +420,7 @@ def show_cost_report():
             cid[:8],
             str(step_count),
             format_token_count(tot_tok),
+            f"${c_flash:,.2f}" if c_flash > 0 else "-",
             f"${c_pro:,.2f}" if c_pro > 0 else "-",
             escape(ws_label[:18]),
             escape(eff_title)
@@ -469,9 +475,9 @@ def build_fzf_items(state: Dict[str, Any]) -> Tuple[str, int]:
 
         tok_data = tok_map.get(cid, {})
         tot_tok = tok_data.get("total_tokens", 0)
-        c_pro = tok_data.get("cost_pro", 0.0)
+        c_cost = tok_data.get("cost", 0.0)
         tok_str = format_token_count(tot_tok) if tot_tok > 0 else "-"
-        cost_str = format_cost(c_pro) if c_pro > 0 else "-"
+        cost_str = format_cost(c_cost) if c_cost > 0 else "-"
 
         tag = "\033[35m[agent]\033[0m" if agent_name else "\033[32m●\033[0m"
         display_col = (
@@ -883,7 +889,7 @@ def main():
     if args.sync_tokens:
         console.print("[bold cyan]Re-syncing token cache...[/bold cyan]")
         st = sync_token_cache(force=True)
-        console.print(f"[bold green]✔[/bold green] Synced {st['sessions']} sessions ({st['updated']} updated, {format_token_count(st['total_tokens'])} tokens, ${st['cost_pro']:.2f} Pro est.)\n")
+        console.print(f"[bold green]✔[/bold green] Synced {st['sessions']} sessions ({st['updated']} updated, {format_token_count(st['total_tokens'])} tokens, ${st['cost_flash']:.2f} Flash / ${st['cost_pro']:.2f} Pro est.)\n")
         return
 
     # 4. Handle List Table

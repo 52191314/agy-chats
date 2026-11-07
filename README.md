@@ -18,8 +18,8 @@
 - 📖 **Full Transcript Pager:** Read formatted full transcripts turn-by-turn with syntax highlights and tool execution details (`t`).
 - 📋 **Cross-Platform Clipboard:** Instantly copy conversation UUIDs or resume commands to clipboard (supports Windows `clip.exe`, macOS `pbcopy`, and Linux `wl-copy`/`xclip`).
 - 🤖 **Subagent Filter:** Toggle between main user conversations and background subagent sessions (`a` or `-a`).
-- 💰 **Token & Cost Analytics (`--cost` / `-C`):** Full breakdown of lifetime Antigravity token consumption (input, output, and context cache read) and estimated commercial Gemini API costs per workspace and session.
-- 📊 **Tabular CLI Mode:** Quick non-interactive list overview via `agy-chats -l` (with step count, token volume, and estimated Gemini cost in USD) and workspace breakdown via `agy-chats -w`.
+- 💰 **Token & Cost Analytics (`--cost` / `-C`):** Full breakdown of lifetime Antigravity token consumption (input, output, and context cache read) and estimated commercial Gemini API costs (defaults to Gemini 3.8 Flash, with Gemini 2.5 Pro reference) per workspace and session.
+- 📊 **Tabular CLI Mode:** Quick non-interactive list overview via `agy-chats -l` (with step count, token volume, and estimated Gemini 3.8 Flash cost in USD) and workspace breakdown via `agy-chats -w`.
 - ⚡ **High-Performance SQLite Token Cache:** Automatically indexes `transcript.jsonl` files into `~/.gemini/antigravity-cli/agy_chats_cache.db` with mtime checking for instantaneous (<0.05s) startup across thousands of sessions.
 
 ---

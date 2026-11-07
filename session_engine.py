@@ -20,6 +20,7 @@ DEFAULT_CONV_DIR = os.path.expanduser("~/.gemini/antigravity-cli/conversations")
 DEFAULT_BRAIN_DIR = os.path.expanduser("~/.gemini/antigravity-cli/brain")
 DEFAULT_SUMMARIES_DB = os.path.expanduser("~/.gemini/antigravity-cli/conversation_summaries.db")
 DEFAULT_TOKEN_CACHE_DB = os.path.expanduser("~/.gemini/antigravity-cli/agy_chats_cache.db")
+DEFAULT_SETTINGS_JSON = os.path.expanduser("~/.gemini/antigravity-cli/settings.json")
 PREVIEW_VIEW_FILE = os.path.expanduser("~/.agy_chats_preview_view")
 
 
@@ -756,19 +757,33 @@ def copy_to_clipboard(text: str) -> bool:
 # ==============================================================================
 
 GEMINI_PRICING = {
-    "gemini-pro": {
-        "name": "Gemini 2.5 Pro",
-        "input": 1.25,        # $1.25 / Million tokens
-        "output": 5.00,       # $5.00 / Million tokens
-        "cache_read": 0.3125, # $0.3125 / Million tokens
-    },
     "gemini-flash": {
-        "name": "Gemini 2.5 Flash",
+        "name": "Gemini 3.8 Flash",
+        "tier": "Flash",
         "input": 0.075,       # $0.075 / Million tokens
         "output": 0.30,       # $0.30 / Million tokens
         "cache_read": 0.01875,# $0.01875 / Million tokens
+    },
+    "gemini-pro": {
+        "name": "Gemini 2.5 Pro",
+        "tier": "Pro",
+        "input": 1.25,        # $1.25 / Million tokens
+        "output": 5.00,       # $5.00 / Million tokens
+        "cache_read": 0.3125, # $0.3125 / Million tokens
     }
 }
+
+
+def get_configured_model() -> str:
+    """Reads configured model name from settings.json (defaults to Gemini 3.8 Flash)."""
+    try:
+        if os.path.exists(DEFAULT_SETTINGS_JSON):
+            with open(DEFAULT_SETTINGS_JSON, "r", encoding="utf-8", errors="ignore") as f:
+                d = json.load(f)
+                return d.get("model", "Gemini 3.8 Flash (High)")
+    except Exception:
+        pass
+    return "Gemini 3.8 Flash (High)"
 
 
 def init_token_cache_db(cache_path: str = DEFAULT_TOKEN_CACHE_DB) -> sqlite3.Connection:
@@ -892,10 +907,10 @@ def sync_token_cache(
 
 
 def get_session_tokens(cid: str, cache_path: str = DEFAULT_TOKEN_CACHE_DB) -> Dict[str, Any]:
-    """Retrieves cached token counts and costs for a conversation."""
+    """Retrieves cached token counts and costs for a conversation (defaulting to Gemini 3.8 Flash)."""
     empty = {
         "input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0,
-        "total_tokens": 0, "cost_pro": 0.0, "cost_flash": 0.0
+        "total_tokens": 0, "cost": 0.0, "cost_flash": 0.0, "cost_pro": 0.0
     }
     if not os.path.exists(cache_path):
         return empty
@@ -909,13 +924,15 @@ def get_session_tokens(cid: str, cache_path: str = DEFAULT_TOKEN_CACHE_DB) -> Di
         row = cur.fetchone()
         conn.close()
         if row:
+            flash_c = row[5] or 0.0
             return {
                 "input_tokens": row[0] or 0,
                 "cache_read_tokens": row[1] or 0,
                 "output_tokens": row[2] or 0,
                 "total_tokens": row[3] or 0,
+                "cost": flash_c,  # Default to Flash
+                "cost_flash": flash_c,
                 "cost_pro": row[4] or 0.0,
-                "cost_flash": row[5] or 0.0,
             }
     except Exception:
         pass
@@ -923,7 +940,7 @@ def get_session_tokens(cid: str, cache_path: str = DEFAULT_TOKEN_CACHE_DB) -> Di
 
 
 def get_all_sessions_tokens(cache_path: str = DEFAULT_TOKEN_CACHE_DB) -> Dict[str, Dict[str, Any]]:
-    """Retrieves all cached token metrics indexed by conversation ID."""
+    """Retrieves all cached token metrics indexed by conversation ID (defaulting to Gemini 3.8 Flash)."""
     if not os.path.exists(cache_path):
         return {}
     try:
@@ -941,8 +958,9 @@ def get_all_sessions_tokens(cache_path: str = DEFAULT_TOKEN_CACHE_DB) -> Dict[st
                 "cache_read_tokens": r[2] or 0,
                 "output_tokens": r[3] or 0,
                 "total_tokens": r[4] or 0,
-                "cost_pro": r[5] or 0.0,
+                "cost": r[6] or 0.0,  # Default to Flash
                 "cost_flash": r[6] or 0.0,
+                "cost_pro": r[5] or 0.0,
             }
             for r in rows
         }
@@ -969,8 +987,6 @@ def format_cost(cost: float) -> str:
         return "-"
     if cost >= 100:
         return f"${cost:.1f}"
-    elif cost >= 1.0:
-        return f"${cost:.2f}"
     elif cost >= 0.01:
         return f"${cost:.2f}"
     return f"${cost:.3f}"
